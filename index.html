@@ -387,10 +387,11 @@ function distance(a,b){
 // Compare the vowel's upper formants with the strength of its lower harmonics.
 function balance(env){return (env[4]+env[5]+env[6]-env[0]-env[1]-env[2])/3}
 function audible(f,noise){return f.env&&f.db>Math.max(noise+5.2,-79)&&f.tone>.36&&f.round>.46}
+const minVoiced=2;
 function profile(frames,floor){
  const voiced=frames.filter(f=>audible(f,floor));
- if(voiced.length<5)return null;
- const db=qtile(voiced.map(f=>f.db),.73);
+ if(voiced.length<minVoiced)return null;
+ const db=voiced.length<4?Math.max(...voiced.map(f=>f.db)):qtile(voiced.map(f=>f.db),.8);
  if(db<floor+6.5)return null;
  const body=voiced.filter(f=>f.db>=db-9);
  const med=body[0].env.map((_,i)=>qtile(body.map(f=>f.env[i]),.5));
@@ -405,34 +406,58 @@ class HoDetector{
   this.middle=(q+n)/2;this.high=(n+l)/2;
   this.reset()
  }
- reset(){this.db=-100;this.rank=0;this.life=0;this.matches=0;this.level=0;this.invalid=false;this.lastOK=0;this.smooth=-100}
- like(f){
-  if(!audible(f,this.floor)||f.db<this.low)return false;
-  return this.voice.some(v=>f.round>=Math.max(.51,v.round-.23)&&f.mid<v.mid+.22&&
-    Math.abs(balance(f.env)-balance(v.med))<5.9&&
-    distance(f.env,v.med)<clamp(2.9+.54*v.spread,4.2,5.4))
+ reset(){
+  this.rank=this.life=this.level=this.otherTime=this.confirm=0;
+  this.age=Infinity;this.prevDB=this.smooth=this.otherDB=-100
+ }
+ confidence(f){
+  if(!audible(f,this.floor)||f.db<this.low)return 0;
+  let quality=0;
+  for(const v of this.voice){
+   if(f.round<Math.max(.51,v.round-.23)||f.mid>=v.mid+.22)continue;
+   const tilt=Math.abs(balance(f.env)-balance(v.med));
+   if(tilt>=6.2)continue;
+   const delta=distance(f.env,v.med),limit=clamp(2.9+.54*v.spread,4.6,5.5);
+   if(f.tone>.55&&tilt<5&&delta<limit*.88)return 2;
+   if(delta<limit)quality=1
+  }
+  return quality
  }
  read(f,ms){
-  const dt=clamp(ms,3,85);
-  this.db=f.db;
-  const match=this.like(f);
+  const dt=clamp(ms,1,500);
+  this.age+=dt;this.life-=dt;
+  const match=this.confidence(f);
   if(!match&&f.db<this.low+1&&f.db>-89){
    const t=f.db>this.floor?4400:2800;
    this.floor=clamp(this.floor+(f.db-this.floor)*(1-Math.exp(-dt/t)),this.base-7,Math.min(this.base+5,this.voice[0].db-6.5))
   }
-  this.invalid=!match&&f.db>Math.max(this.low,this.floor+6);
-  this.life-=dt;
+  // A new onset can trigger at once. If we are in the middle of another
+  // voiced sound, don't mistake a passing resemblance for a fresh Ho.
+  const voiced=audible(f,this.floor);
+  if(!voiced||f.db>this.otherDB+4.5||ms>100)this.otherTime=0;
+  this.otherDB=Math.max(-100,this.otherDB-dt*.034);
+  if(!match){
+   this.confirm=0;
+   if(voiced){this.otherDB=Math.max(this.otherDB,f.db);this.otherTime+=Math.min(dt,32)}
+  }
+  // Each frame covers 46 ms. A clear vowel works alone. For a borderline
+  // vowel, allow two nearby frames, including a brief break between them.
   if(match){
-   this.smooth=this.matches?this.smooth+(f.db-this.smooth)*(1-Math.exp(-dt/47)):f.db;
-   this.matches+=Math.min(dt,35);
-   if(this.matches>=65){
-    let a=this.smooth;
-    const h=.8;
-    this.rank=a>this.high+(this.rank===3?-h:h*.25)?3:a>this.middle+(this.rank>=2?-h:0)?2:1;
-    this.life=330;
-    this.lastOK=this.rank
+   const nearby=this.age<=58;
+   this.confirm=(nearby?this.confirm:0)+Math.min(dt,32);
+   const midVowel=this.otherTime>=60&&f.db<this.otherDB+2.4;
+   if((midVowel?this.confirm>=80:match===2||nearby)&&f.db>this.otherDB-5){
+    // Follow the attack quickly and let the level fall more gradually.
+    const prior=nearby?Math.max(this.prevDB,this.smooth):f.db;
+    const a=prior+(f.db-prior)*(1-Math.exp(-this.age/(f.db>prior?10:52)));
+    this.smooth=a;
+    this.rank=a>this.high+(this.rank===3?-.8:.2)?3:a>this.middle+(this.rank>=2?-.8:0)?2:1;
+    this.life=330;this.otherDB=-100;this.otherTime=0
+   }else if(!nearby){
+    this.smooth=f.db
    }
-  }else this.matches=0;
+   this.prevDB=f.db;this.age=0
+  }
   if(this.life<=0)this.rank=0;
   else if(this.life<195&&this.rank>1)this.rank=1;
   this.level=clamp((f.db-this.floor)/(this.voice[2].db-this.floor+3),0,1);
@@ -464,7 +489,8 @@ function receive(f){
 }
 function pollMic(){
  const t=performance.now();
- if(analyser&&t-readAt>=19){
+ // Read on each 60 Hz frame to catch short syllables.
+ if(analyser&&t-readAt>=12){
   readAt=t;analyser.getFloatTimeDomainData(buf);receive(analyse(buf,context.sampleRate));
  }
  if(activeMic&&t-lastFrame>2300&&state!=='error')micFailed('lost')
@@ -529,7 +555,7 @@ function stageCal(i,msg){
 }
 function sampleCheck(f,dt){
  elapsed+=dt;visualDB=f.db;
- if(elapsed<290)return;
+ if(elapsed<(calStep<0?290:140))return;
  samples.push(f);
  if(calStep<0){
   calFraction=clamp((elapsed-290)/1450,0,1);
@@ -540,17 +566,17 @@ function sampleCheck(f,dt){
  }
  if(audible(f,floor)){firstHo=firstHo||elapsed;lastHo=elapsed}
  let count=samples.filter(o=>audible(o,floor)).length;
- calFraction=clamp(count/12,0,1);
+ calFraction=clamp(count/minVoiced,0,1);
  if(elapsed>3100&&samples.every(o=>o.db< -90)){micFailed('muted');return}
- if(elapsed>8500&&count<5){
+ if(elapsed>8500&&count<minVoiced){
   const top=Math.max(...samples.map(o=>o.db));
   if(top< -86){micFailed('muted');return}
-  if(retryCount++<1){stageCal(calStep,'Try a longer Ho, a little closer.');return}
+  if(retryCount++<1){stageCal(calStep,'Try one clear Ho a little closer.');return}
   micFailed('unclear');return
  }
- if(elapsed<1480||count<5||(count<12&&elapsed<3000))return;
- // Finish hearing a pair before showing the next prompt.
- if(elapsed-firstHo<1120&&(elapsed-lastHo<210||elapsed-firstHo<770))return;
+ if(elapsed<950||count<minVoiced)return;
+ // A single short Ho is enough. Leave a little space before the next level.
+ if(elapsed-lastHo<225&&elapsed-firstHo<1100)return;
  const p=profile(samples,floor);
  if(!p){
   if(elapsed>5500){if(++retryCount>1){micFailed('unclear');return}stageCal(calStep,'Come closer and try again.')}
@@ -834,7 +860,7 @@ function layoutButtons(){
 }
 function announce(){
  if(state==='home')return 'Ho Ho Hover. Solo flight. High score '+best+'. Select Play to check your microphone.';
- if(state==='cal')return calStep===-1?'Stay quiet while we measure the room.':'Say Ho twice in a '+['quiet','normal','louder'][calStep]+' voice.';
+ if(state==='cal')return calStep===-1?'Stay quiet while we measure the room.':'Say Ho once in a '+['quiet','normal','louder'][calStep]+' voice.';
  if(state==='ready')return 'Check complete. Try the microphone, or select '+(keepCourse?'Resume.':'Fly.');
  if(state==='end')return why+'. Score '+score+'. Best '+best+'.';
  if(state==='error')return trouble[issue].join(' ');
@@ -898,7 +924,7 @@ function soundCheck(){
   box(x,p+45,47,5,i<calStep+1?mint:'#37466d',1);if(i===calStep+1&&calFraction>0)fill(x,p+45,47*calFraction,5,gold)
  }
  pixels(title,c,p+68,2,quiet?frost:swatch[calStep+1]);
- caption(quiet?'Stay quiet for a moment.':['Say “Ho, ho” softly, with a little voice.','Say “Ho, ho” in your regular voice.','Say “Ho, ho” a bit louder. No need to shout.'][calStep],c,p+99,11,snow,270);
+ caption(quiet?'Stay quiet for a moment.':['Say one soft “Ho” without whispering.','Say one “Ho” in your regular voice.','Say one louder “Ho”. No need to shout.'][calStep],c,p+99,11,snow,270);
  meter(c-100,p+118,200,clamp((visualDB+81)/77,0,1));
  let sub=redoText|| (quiet?'Measuring background noise…':elapsed>4400?'Check your mic and try another Ho.':(calStep+2)+' of 4   •   Keep the tablet in place');
  caption(sub,c,p+153,10,redoText?gold:frost,270);
@@ -906,7 +932,7 @@ function soundCheck(){
 }
 function live(t){
  let c=mid(),p=panelY(),v=detector;
- panel('READY TO FLY','Try a few “Ho” sounds and watch Santa move.');
+ panel('READY TO FLY','Try one short “Ho”, then a quick “Ho, ho!”');
  crew(c,p+88+practiceY,.65,t,practiceSpeed*.002,false);
  meter(c-106,p+119,129,v.level,true);
  pixels(ranks[v.rank],c+60,p+122,1,swatch[v.rank],0,1);
@@ -938,9 +964,9 @@ function results(t){
 function guide(){
  const c=mid(),p=panelY();
  panel('HOW TO PLAY');
- caption('Use only “Ho” to steer Santa.',c,p+49,11);
+ caption('One “Ho” is enough to steer Santa.',c,p+49,11);
  instructionStrip(p+63,Math.min(W-42,312));
- caption('Repeat at the same volume to keep going.',c,p+115,10,frost,274);
+ caption('Repeat as quickly as you like to keep going.',c,p+115,10,frost,274);
  caption('Fly between the chimneys and icicles.',c,p+135,10);
  caption('+1 per gap    •    +1 per gift',c,p+156,11,gold)
 }
